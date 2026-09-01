@@ -64,47 +64,69 @@ In this case, the properties `otelTraceID` & `otelSpanID` will be renamed to `tr
 
 ## Non-blocking mode
 
-The given example is blocking (i.e. each call will wait for the message to be sent).  
-But you can use the built-in `QueueHandler` and` QueueListener` to send messages in a separate thread.
+Adding a `LokiHandler` to a logger directly is **blocking**: every log call does an
+HTTP POST to Loki on the calling thread and waits for the response. In a request
+handler that puts Loki's latency (and Loki's rate limiting) straight into your own
+response time.
+
+Use `LokiQueueHandler` instead. It attaches to the logger, creates the
+`LokiHandler` and a `QueueListener`, and starts the listener, so the calling
+thread only puts the record on a queue.
 
 ```python
-import logging.handlers
 import logging_loki
-from multiprocessing import Queue
-
-
-queue = Queue(-1)
-handler = logging.handlers.QueueHandler(queue)
-handler_loki = logging_loki.LokiHandler(
-    url="https://my-loki-instance/loki/api/v1/push",
-    tags={"application": "my-app"},
-    headers={"X-Scope-OrgID": "example-id"},
-    auth=("username", "password"),
-    props_to_labels: Optional[list[str]] = ["foo"]
-)
-logging.handlers.QueueListener(queue, handler_loki)
-
-logger = logging.getLogger("my-logger")
-logger.addHandler(handler)
-logger.error(...)
-```
-
-Or you can use `LokiQueueHandler` shortcut, which will automatically create listener and handler.
-
-```python
-import logging.handlers
-import logging_loki
-from multiprocessing import Queue
+from queue import Queue
 
 
 handler = logging_loki.LokiQueueHandler(
     Queue(-1),
+    batch_interval=2,  # seconds; omit or pass 0 to push every record separately
     url="https://my-loki-instance/loki/api/v1/push",
     tags={"application": "my-app"},
+    headers={"X-Scope-OrgID": "example-id"},
     auth=("username", "password"),
+    props_to_labels=["foo"],
 )
 
 logger = logging.getLogger("my-logger")
 logger.addHandler(handler)
 logger.error(...)
 ```
+
+If you wire the queue up by hand, **you must start the listener yourself** —
+a `QueueListener` that is never started means nothing ever drains the queue and
+no log line reaches Loki:
+
+```python
+queue = Queue(-1)
+handler = logging.handlers.QueueHandler(queue)
+handler_loki = logging_loki.LokiHandler(url=..., tags=...)
+listener = logging.handlers.QueueListener(queue, handler_loki)
+listener.start()  # <- required
+```
+
+## Batching and timeouts
+
+With `batch_interval` set, records are buffered and pushed as one request. This
+is what keeps Loki from answering with `429 Too Many Requests`: without it every
+log line is its own POST and its own stream.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `LOKI_BATCH_INTERVAL` | `2` | Seconds between batched pushes (`LokiLogger` only). `0` disables batching. |
+| `LOKI_MAX_BATCH_BUFFER_SIZE` | `1000` | Records buffered before a push happens regardless of the interval. |
+| `LOKI_CONNECT_TIMEOUT` | `2` | Connect timeout, in seconds, for a push to Loki. |
+| `LOKI_READ_TIMEOUT` | `5` | Read timeout, in seconds, for a push to Loki. |
+
+A push that Loki rejects (`429`, or any other unexpected status) raises
+`logging_loki.emitter.LokiPushError` and the records in that batch are dropped.
+The HTTP session is kept open, since the connection is still healthy — only a
+transport-level failure closes it and forces a reconnect.
+
+## Forking servers
+
+`LokiQueueHandler` does its work on background threads, and threads do not
+survive `fork()`. Handlers built before the fork — a logger created at import
+time under `gunicorn --preload`, for example — recreate their queue, listener
+and flush threads in the child automatically, so each worker delivers its own
+records and does not re-send the parent's.

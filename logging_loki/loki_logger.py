@@ -1,7 +1,13 @@
 import logging
 import logging.handlers
-from multiprocessing import Queue
-from .handlers import LokiHandler
+from os import getenv
+from queue import Queue
+
+from .handlers import LokiQueueHandler
+
+#: Seconds between batched pushes to Loki. Set to 0 to push every record
+#: separately (still off the calling thread).
+LOKI_BATCH_INTERVAL = float(getenv("LOKI_BATCH_INTERVAL", 2))
 
 
 class LokiLogger:
@@ -12,7 +18,8 @@ class LokiLogger:
         headers: dict | None = None,
         log_format: str | None = None,
         log_dateformat: str | None = None,
-        log_level: str | int = logging.INFO
+        log_level: str | int = logging.INFO,
+        batch_interval: float | None = None
     ):
         logging.basicConfig(
             format="%(asctime)s %(process)d,%(threadName)s %(filename)s:%(lineno)d [%(levelname)s] %(message)s" if
@@ -21,17 +28,21 @@ class LokiLogger:
             level=log_level
         )
         self.logger = logging.getLogger(__name__)
+        self.handler: LokiQueueHandler | None = None
         # only log to loki if loki_url is configured
         if loki_url:
-            queue = Queue(-1)
-            logging.handlers.QueueHandler(queue)
-            handler_loki = LokiHandler(
+            # LokiQueueHandler owns the queue plumbing: the calling thread only
+            # puts the record on the queue, and a listener thread does the HTTP
+            # push. Attaching a bare LokiHandler here instead would make every
+            # log call a blocking POST to Loki on the caller's thread.
+            self.handler = LokiQueueHandler(
+                Queue(-1),
+                batch_interval=LOKI_BATCH_INTERVAL if batch_interval is None else batch_interval,
                 url=loki_url,
                 tags=default_loki_labels,
                 headers=headers,
             )
-            logging.handlers.QueueListener(queue, handler_loki)
-            self.logger.addHandler(handler_loki)
+            self.logger.addHandler(self.handler)
             self.info(
                 "Loki url is configured, logs will be exported to Loki"
             )
@@ -39,6 +50,11 @@ class LokiLogger:
             self.info(
                 "Loki url is not configured, logs will not be exported to Loki"
             )
+
+    def flush(self):
+        """Push everything currently buffered to Loki."""
+        if self.handler is not None:
+            self.handler.flush()
 
     def debug(self, msg: str, tags=None):
         self.logger.debug(msg, extra={

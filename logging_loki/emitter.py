@@ -4,6 +4,7 @@ import copy
 import functools
 import json
 import logging
+import os
 import threading
 import time
 from logging.config import ConvertingDict
@@ -14,6 +15,27 @@ import requests
 from logging_loki import const
 
 BasicAuth = Optional[Tuple[str, str]]
+
+#: Connect/read timeout for a push to Loki. Never post without one: an
+#: unresponsive Loki would otherwise block the emitting thread indefinitely.
+LOKI_CONNECT_TIMEOUT = float(os.environ.get('LOKI_CONNECT_TIMEOUT', 2))
+LOKI_READ_TIMEOUT = float(os.environ.get('LOKI_READ_TIMEOUT', 5))
+
+
+class LokiPushError(ValueError):
+    """
+    Loki answered a push with an unexpected status code.
+
+    The request completed, so the connection itself is still healthy: a 429 is
+    backpressure, not a broken socket. Subclasses `ValueError` to stay
+    compatible with callers that caught the previously raised error.
+    """
+
+    def __init__(self, status_code: int):
+        self.status_code = status_code
+        super().__init__(
+            "Unexpected Loki API response status code: {0}".format(status_code)
+        )
 
 
 def with_lock(method: Callable):
@@ -49,6 +71,10 @@ class LokiEmitter:
         level_tag: Optional[str] = const.level_tag,
         logger_tag: Optional[str] = const.logger_tag,
         verify: Union[bool, str] = True,
+        timeout: Union[float, Tuple[float, float]] = (
+            LOKI_CONNECT_TIMEOUT,
+            LOKI_READ_TIMEOUT,
+        ),
     ):
         """
         Create new Loki emitter.
@@ -57,6 +83,8 @@ class LokiEmitter:
             url: Endpoint used to send log entries to Loki (e.g. `https://my-loki-instance/loki/api/v1/push`).
             tags: Default tags added to every log record.
             auth: Optional tuple with username and password for basic HTTP authentication.
+            timeout: Timeout passed to `requests`, either a single value or a
+                `(connect, read)` tuple.
 
         """
         #: Tags that will be added to all records handled by this handler.
@@ -77,6 +105,8 @@ class LokiEmitter:
         self.logger_tag: str = logger_tag
         # verify param to be past to requests, can be a bool (to enable/disable SSL verification) or a path to a CA bundle
         self.verify = verify
+        #: Timeout passed to requests, a single value or a (connect, read) tuple
+        self.timeout = timeout
 
         self._session: Optional[requests.Session] = None
         self._lock = threading.Lock()
@@ -103,12 +133,12 @@ class LokiEmitter:
 
     def _post_to_loki(self, payload: dict):
         payload = self.convert_stream_key_values_to_string(payload)
-        resp = self.session.post(self.url, json=payload, headers=self.headers)
+        resp = self.session.post(
+            self.url, json=payload, headers=self.headers, timeout=self.timeout
+        )
         # TODO: Enqueue logs instead of raising an error and losing the logs
         if resp.status_code != self.success_response_code:
-            raise ValueError(
-                "Unexpected Loki API response status code: {0}".format(resp.status_code)
-            )
+            raise LokiPushError(resp.status_code)
 
     @property
     def session(self) -> requests.Session:
@@ -118,6 +148,15 @@ class LokiEmitter:
             self._session.auth = self.auth or None
             self._session.verify = self.verify
         return self._session
+
+    def reset_session(self):
+        """
+        Drop the session without closing it, for use in a forked child.
+
+        The parent process still owns the underlying socket, so closing it here
+        would break the parent's connection. The next push builds a new session.
+        """
+        self._session = None
 
     def close(self):
         """Close HTTP session."""

@@ -8,19 +8,63 @@ from logging.handlers import QueueListener
 import os
 from queue import Queue
 import sys
+import threading
 import time
-from typing import Callable, Optional, Union
+from typing import Callable, Optional, Tuple, Union
+import weakref
+
+import requests
+
 from logging_loki import const
 
 from logging_loki.emitter import BasicAuth, LokiEmitter
 
-LOKI_MAX_BATCH_BUFFER_SIZE = int(os.environ.get('LOKI_MAX_BATCH_BUFFER_SIZE', 10))
+#: Number of records buffered before a batch is pushed regardless of the
+#: interval. Kept high on purpose: a small capacity defeats batching and is what
+#: earns rate limit (429) responses from Loki.
+LOKI_MAX_BATCH_BUFFER_SIZE = int(os.environ.get('LOKI_MAX_BATCH_BUFFER_SIZE', 1000))
 
 # capture original stdout and stderr
 _sys_out = sys.stdout
 _sys_err = sys.stderr
 
 _error_logger = logging.getLogger(const.LOGLOG_LOGGER_NAME)
+
+#: Handlers whose worker threads have to be recreated in a forked child.
+#: Threads do not survive a fork, so a handler built before the fork (a logger
+#: created at import time under `gunicorn --preload`, for instance) would sit in
+#: every worker with nothing left to drain its queue and silently stop
+#: delivering logs.
+_handlers_to_restart_after_fork: weakref.WeakSet = weakref.WeakSet()
+
+
+def _replacement_queue(queue: Queue) -> Queue:
+    """
+    Build a fresh queue to stand in for one that did not survive a fork.
+
+    The inherited queue cannot be reused: its condition variable still holds the
+    waiter of the parent's listener thread, so the first `notify()` would wake
+    that dead waiter instead of the child's own listener and no record would
+    ever be dequeued. Its contents are the parent's records anyway, and the
+    parent still has its own listener to push them.
+    """
+    try:
+        return type(queue)(-1)
+    except Exception:
+        return Queue(-1)
+
+
+def _restart_workers_after_fork() -> None:
+    for handler in list(_handlers_to_restart_after_fork):
+        # noinspection PyBroadException
+        try:
+            handler.restart_worker()
+        except Exception as exc:
+            _error_logger.error(exc, exc_info=True)
+
+
+if hasattr(os, 'register_at_fork'):
+    os.register_at_fork(after_in_child=_restart_workers_after_fork)
 
 def with_original_stdout(method: Callable):
     @functools.wraps(method)
@@ -44,13 +88,43 @@ class LokiQueueHandler(QueueHandler):
 
         self.listener = QueueListener(self.queue, self.handler)
         self.listener.start()
+        self._listener_running = True
+        _handlers_to_restart_after_fork.add(self)
+
+    def restart_worker(self) -> None:
+        """Recreate the queue and listener thread, and reset the chain below."""
+        self.queue = _replacement_queue(self.queue)
+        self.handler.restart_worker()
+        self.listener = QueueListener(self.queue, self.handler)
+        self.listener.start()
+        self._listener_running = True
+
+    def _stop_listener(self) -> None:
+        """Stop the listener once, draining the queue into the target handler."""
+        if getattr(self, '_listener_running', False):
+            self._listener_running = False
+            self.listener.stop()
 
     def flush(self) -> None:
         super().flush()
         self.handler.flush()
 
+    def close(self) -> None:
+        """
+        Drain and push everything still in flight before shutting down.
+
+        `logging.shutdown()` calls this at interpreter exit. Stopping the
+        listener first drains the queue into the batch handler; flushing it
+        afterwards pushes the records still sitting in the batch buffer.
+        """
+        try:
+            self._stop_listener()  # drains the queue into the target handler
+            self.handler.close()   # flushes what is buffered, then releases it
+        finally:
+            super().close()
+
     def __del__(self):
-        self.listener.stop()
+        self._stop_listener()
 
 class LokiHandler(logging.Handler):
     """
@@ -71,7 +145,8 @@ class LokiHandler(logging.Handler):
         props_to_labels: Optional[list[str]] = None,
         level_tag: Optional[str] = const.level_tag,
         logger_tag: Optional[str] = const.logger_tag,
-        verify: Union[bool, str] = True
+        verify: Union[bool, str] = True,
+        timeout: Optional[Union[float, Tuple[float, float]]] = None,
     ):
         """
         Create new Loki logging handler.
@@ -86,15 +161,39 @@ class LokiHandler(logging.Handler):
             level_tag: Label name indicating logging level.
             logger_tag: Label name indicating logger name.
             verify: Either a boolean, in which case it controls whether we verify the server's TLS certificate, or a string, in which case it must be a path to a CA bundle to use.
+            timeout: Optional timeout passed to `requests`, either a single value or a `(connect, read)` tuple. Defaults to the emitter's own timeout.
 
         """
         super().__init__()
-        self.emitter = LokiEmitter(url, tags, headers, auth, as_json, props_to_labels, level_tag, logger_tag, verify)
+        emitter_kwargs = {} if timeout is None else {"timeout": timeout}
+        self.emitter = LokiEmitter(
+            url, tags, headers, auth, as_json, props_to_labels, level_tag, logger_tag, verify,
+            **emitter_kwargs,
+        )
 
     def handleError(self, exc: Exception):  # noqa: N802
-        """Close emitter and let default handler take actions on error."""
+        """
+        Report the error, closing the emitter only if the transport is suspect.
+
+        A push Loki answered and rejected (429, 4xx, 5xx) says nothing about the
+        connection. Closing the session on those would force a fresh TCP + TLS
+        handshake for every following log record, which is far more expensive
+        than the failed push itself.
+        """
         _error_logger.error(exc, exc_info=True)
-        self.emitter.close()
+        if isinstance(exc, requests.RequestException):
+            self.emitter.close()
+
+    def restart_worker(self) -> None:
+        """Give up the session inherited from the parent process."""
+        self.emitter.reset_session()
+
+    def close(self) -> None:
+        """Release the HTTP session before shutting down."""
+        try:
+            self.emitter.close()
+        finally:
+            super().close()
 
     @with_original_stdout
     def emit(self, record: logging.LogRecord):
@@ -120,9 +219,52 @@ class LokiBatchHandler(MemoryHandler):
     target: LokiHandler
 
     def __init__(self, interval: float, capacity: int = LOKI_MAX_BATCH_BUFFER_SIZE, **kwargs):
+        # MemoryHandler flushes on every record at or above flushLevel (ERROR by
+        # default), so an error burst would push once per record. Errors are
+        # exactly what arrives in bursts, so let the interval govern them too.
+        kwargs.setdefault("flushLevel", logging.CRITICAL)
         super().__init__(capacity, **kwargs)
         self.interval = interval
         self._last_flush_time = time.time()
+        self._stopped = threading.Event()
+        self._start_flush_thread()
+
+    def _start_flush_thread(self) -> None:
+        self._flush_thread = threading.Thread(
+            target=self._flush_periodically,
+            name="LokiBatchFlush",
+            daemon=True,
+        )
+        self._flush_thread.start()
+
+    def _flush_periodically(self) -> None:
+        """
+        Flush on the interval even while no records arrive.
+
+        `shouldFlush` is only consulted when a record is emitted, so without
+        this the last records before a quiet period would sit in the buffer
+        until the next log call.
+        """
+        while not self._stopped.wait(self.interval):
+            if time.time() - self._last_flush_time >= self.interval:
+                self.flush()
+
+    def restart_worker(self) -> None:
+        """Recreate the flush timer thread and reset the target handler."""
+        self.buffer.clear()  # these records belong to the parent process
+        self._stopped = threading.Event()
+        self._start_flush_thread()
+        self.target.restart_worker()
+
+    def close(self) -> None:
+        """Stop the timer, flush what is left, and close the target handler."""
+        self._stopped.set()
+        target = self.target
+        try:
+            super().close()  # flushes the buffer, then drops the target
+        finally:
+            if target is not None:
+                target.close()
 
     def flush(self) -> None:
         self.acquire()
