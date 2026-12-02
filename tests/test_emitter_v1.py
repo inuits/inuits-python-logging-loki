@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 
 import logging
+import json
 from logging.config import dictConfig as loggingDictConfig
 from queue import Queue
 from typing import Tuple
@@ -190,3 +191,81 @@ def test_batch_records_sent_to_emitter_url(emitter_v1):
     }
     for stream in streams:
         assert stream["stream"] == expected
+
+
+def test_payload_without_metadata_keeps_two_values(emitter_v1):
+    emitter, session = emitter_v1
+    emitter(create_record(), "Test")
+    assert len(get_stream(session)["values"][0]) == 2
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+@pytest.mark.parametrize("mapping", [
+    ["otelTraceID", "otelSpanID"],
+    {"otelTraceID": "trace_id", "otelSpanID": "span_id"},
+])
+def test_otel_properties_are_sent_as_metadata(emitter_v1, as_json, mapping):
+    emitter, session = emitter_v1
+    emitter.as_json = as_json
+    emitter.props_to_structured_metadata = mapping
+    record = create_record(extra={"otelTraceID": "abc123", "otelSpanID": "def456"})
+    emitter(record, "Test")
+
+    stream = get_stream(session)
+    expected = (
+        {"otelTraceID": "abc123", "otelSpanID": "def456"}
+        if isinstance(mapping, list) else {"trace_id": "abc123", "span_id": "def456"}
+    )
+    assert stream["values"][0][2] == expected
+    assert not expected.keys() & stream["stream"].keys()
+    if as_json:
+        assert json.loads(stream["values"][0][1])["msg"] == "Test"
+    else:
+        assert stream["values"][0][1] == "Test"
+
+
+def test_metadata_precedence_and_scalar_conversion(emitter_v1):
+    emitter, session = emitter_v1
+    defaults = {"source": "default", "trace_id": "default", "count": 0}
+    extra = {"trace_id": "explicit", "enabled": False, "empty": "", "none": None}
+    emitter.structured_metadata = defaults
+    emitter.props_to_structured_metadata = {"otelTraceID": "trace_id"}
+    record = create_record(extra={"otelTraceID": "mapped", "structured_metadata": extra})
+    emitter(record, "Test")
+
+    assert get_stream(session)["values"][0][2] == {
+        "source": "default", "trace_id": "explicit", "count": "0",
+        "enabled": "False", "empty": "", "none": "null",
+    }
+    assert defaults["trace_id"] == "default"
+    assert extra["enabled"] is False
+
+
+def test_missing_metadata_properties_are_omitted(emitter_v1):
+    emitter, session = emitter_v1
+    emitter.props_to_structured_metadata = ["otelTraceID"]
+    emitter(create_record(), "Test")
+    assert len(get_stream(session)["values"][0]) == 2
+
+
+@pytest.mark.parametrize("metadata", [
+    {"nested": {"key": "value"}}, {"nested": ["value"]}, {123: "value"}, "invalid",
+])
+def test_invalid_metadata_is_rejected_before_post(emitter_v1, metadata):
+    emitter, session = emitter_v1
+    with pytest.raises(TypeError):
+        emitter(create_record(extra={"structured_metadata": metadata}), "Test")
+    session().post.assert_not_called()
+
+
+def test_batch_metadata_stays_with_its_record(emitter_v1):
+    emitter, session = emitter_v1
+    emitter.emit_batch([
+        (create_record(extra={"structured_metadata": {"trace_id": "first"}}), "one"),
+        (create_record(extra={"structured_metadata": {"trace_id": "second"}}), "two"),
+        (create_record(), "three"),
+    ])
+    streams = session().post.call_args[1]["json"]["streams"]
+    assert streams[0]["values"][0][1:] == ["one", {"trace_id": "first"}]
+    assert streams[1]["values"][0][1:] == ["two", {"trace_id": "second"}]
+    assert streams[2]["values"][0][1:] == ["three"]
