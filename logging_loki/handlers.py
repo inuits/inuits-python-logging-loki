@@ -147,6 +147,8 @@ class LokiHandler(logging.Handler):
         logger_tag: Optional[str] = const.logger_tag,
         verify: Union[bool, str] = True,
         timeout: Optional[Union[float, Tuple[float, float]]] = None,
+        structured_metadata: Optional[dict] = None,
+        props_to_structured_metadata: Optional[list[str] | dict] = None,
     ):
         """
         Create new Loki logging handler.
@@ -162,12 +164,16 @@ class LokiHandler(logging.Handler):
             logger_tag: Label name indicating logger name.
             verify: Either a boolean, in which case it controls whether we verify the server's TLS certificate, or a string, in which case it must be a path to a CA bundle to use.
             timeout: Optional timeout passed to `requests`, either a single value or a `(connect, read)` tuple. Defaults to the emitter's own timeout.
+            structured_metadata: Default metadata attached to each log entry.
+            props_to_structured_metadata: List of record properties to send as metadata, or a dict to rename them.
 
         """
         super().__init__()
         emitter_kwargs = {} if timeout is None else {"timeout": timeout}
         self.emitter = LokiEmitter(
             url, tags, headers, auth, as_json, props_to_labels, level_tag, logger_tag, verify,
+            structured_metadata=structured_metadata,
+            props_to_structured_metadata=props_to_structured_metadata,
             **emitter_kwargs,
         )
 

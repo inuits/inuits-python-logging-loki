@@ -143,6 +143,27 @@ def test_batched_records_are_pushed_in_a_single_request(session):
     assert len(session.posts[0]["streams"]) == 5
 
 
+@pytest.mark.parametrize("batch_interval", [None, 60])
+def test_queue_preserves_otel_and_explicit_metadata(session, batch_interval):
+    handler = LokiQueueHandler(
+        Queue(-1), batch_interval=batch_interval, url=emitter_url,
+        structured_metadata={"source": "test"},
+        props_to_structured_metadata={"otelTraceID": "trace_id"},
+    )
+    logger = logging.Logger("metadata")
+    logger.addHandler(handler)
+    try:
+        logger.info("Test", extra={
+            "otelTraceID": "abc123", "structured_metadata": {"user_id": "user123"},
+        })
+    finally:
+        handler.close()
+
+    assert session.posts[0]["streams"][0]["values"][0][1:] == [
+        "Test", {"source": "test", "trace_id": "abc123", "user_id": "user123"},
+    ]
+
+
 def test_error_burst_does_not_push_per_record(session):
     """MemoryHandler flushes on ERROR by default; errors are what arrive in bursts."""
     handler = LokiQueueHandler(Queue(-1), batch_interval=60, url=emitter_url)
