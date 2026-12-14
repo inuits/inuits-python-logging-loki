@@ -256,3 +256,126 @@ def test_records_are_still_delivered_after_a_fork(monkeypatch, tmp_path):
     )
     child_lines = [line for line in lines if line.startswith("{0} ".format(pid))]
     assert len(child_lines) == 1, "child pushed the parent's records too: {0}".format(lines)
+
+
+class SequenceSession(FakeSession):
+    """Answers each push with the next status code (or raises the next exception)."""
+
+    def __init__(self, outcomes, retry_after=None):
+        super().__init__()
+        self.outcomes = list(outcomes)
+        self.retry_after = retry_after
+
+    def post(self, url, json=None, headers=None, timeout=None):
+        outcome = self.outcomes.pop(0) if self.outcomes else 204
+        self.posts.append({"streams": json["streams"]})
+        if isinstance(outcome, Exception):
+            raise outcome
+        response = requests.Response()
+        response.status_code = outcome
+        if self.retry_after is not None:
+            response.headers["Retry-After"] = self.retry_after
+        return response
+
+
+def use_sequence(monkeypatch, outcomes, retry_after=None) -> SequenceSession:
+    session = SequenceSession(outcomes, retry_after)
+    monkeypatch.setattr(LokiEmitter, "session_class", staticmethod(lambda: session))
+    return session
+
+
+def fast_emitter(**kwargs) -> LokiEmitter:
+    return LokiEmitter(url=emitter_url, min_backoff=0.001, max_backoff=0.01, **kwargs)
+
+
+@pytest.mark.parametrize("failure", [429, 500, 503, requests.ConnectionError("reset"), requests.Timeout("slow")])
+def test_retryable_failure_is_retried_until_it_succeeds(monkeypatch, failure):
+    session = use_sequence(monkeypatch, [failure, failure, 204])
+
+    fast_emitter(max_retries=5)(create_record(), "")
+
+    assert len(session.posts) == 3
+
+
+def test_retries_run_out_and_the_last_error_is_raised(monkeypatch):
+    session = use_sequence(monkeypatch, [429] * 10)
+
+    with pytest.raises(LokiPushError) as excinfo:
+        fast_emitter(max_retries=3)(create_record(), "")
+
+    assert excinfo.value.status_code == 429
+    assert len(session.posts) == 4  # first attempt + 3 retries
+
+
+@pytest.mark.parametrize("status_code", [400, 401, 404])
+def test_client_errors_are_not_retried(monkeypatch, status_code):
+    session = use_sequence(monkeypatch, [status_code, 204])
+
+    with pytest.raises(LokiPushError):
+        fast_emitter(max_retries=5)(create_record(), "")
+
+    assert len(session.posts) == 1
+
+
+def test_bare_handler_does_not_retry_by_default(monkeypatch):
+    """A bare LokiHandler pushes on the logging thread: backoff would block it."""
+    session = use_sequence(monkeypatch, [429, 204])
+
+    LokiHandler(url=emitter_url).emit(create_record())
+
+    assert len(session.posts) == 1
+
+
+def test_queue_handler_retries_by_default(monkeypatch):
+    session = use_sequence(monkeypatch, [429, 204])
+    handler = LokiQueueHandler(Queue(-1), url=emitter_url, min_backoff=0.001, max_backoff=0.01)
+    logger = logging.Logger("retried")
+    logger.addHandler(handler)
+
+    logger.info("Test")
+    delivered = wait_for(lambda: len(session.posts) == 2)
+    handler.close()
+
+    assert delivered, "rate limited push was not retried"
+    assert session.posts[0]["streams"] == session.posts[1]["streams"]
+
+
+def test_backoff_doubles_and_is_capped():
+    emitter = LokiEmitter(url=emitter_url, min_backoff=1, max_backoff=8)
+
+    for attempt, ceiling in enumerate([1, 2, 4, 8, 8, 8]):
+        delay = emitter.backoff_delay(attempt)
+        assert ceiling / 2 <= delay <= ceiling
+
+
+def test_retry_after_is_honoured_within_the_cap():
+    emitter = LokiEmitter(url=emitter_url, min_backoff=0.5, max_backoff=30)
+
+    assert emitter.backoff_delay(0, retry_after=10) == 10
+    assert emitter.backoff_delay(0, retry_after=3600) == 30
+
+
+def test_retry_after_header_reaches_the_error(monkeypatch):
+    use_sequence(monkeypatch, [429], retry_after="7")
+
+    with pytest.raises(LokiPushError) as excinfo:
+        LokiEmitter(url=emitter_url)(create_record(), "")
+
+    assert excinfo.value.retry_after == 7
+
+
+def test_close_cuts_a_pending_backoff_short(monkeypatch):
+    """Shutdown must not sit out minutes of backoff against a rate limiting Loki."""
+    session = use_sequence(monkeypatch, [429] * 100)
+    handler = LokiQueueHandler(
+        Queue(-1), batch_interval=0.05, url=emitter_url, min_backoff=60, max_backoff=60,
+    )
+    logger = logging.Logger("shutdown")
+    logger.addHandler(handler)
+    logger.info("Test")
+    assert wait_for(lambda: len(session.posts) >= 1)
+
+    started = time.monotonic()
+    handler.close()
+
+    assert time.monotonic() - started < 5

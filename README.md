@@ -158,11 +158,27 @@ log line is its own POST and its own stream.
 | `LOKI_MAX_BATCH_BUFFER_SIZE` | `1000` | Records buffered before a push happens regardless of the interval. |
 | `LOKI_CONNECT_TIMEOUT` | `2` | Connect timeout, in seconds, for a push to Loki. |
 | `LOKI_READ_TIMEOUT` | `5` | Read timeout, in seconds, for a push to Loki. |
+| `LOKI_MAX_RETRIES` | `10` | Retries of a failed push (`LokiQueueHandler` only). `0` disables retrying. |
+| `LOKI_MIN_BACKOFF` | `0.5` | Seconds before the first retry; doubles on every following one. |
+| `LOKI_MAX_BACKOFF` | `300` | Upper bound, in seconds, of a single wait between retries. |
 
-A push that Loki rejects (`429`, or any other unexpected status) raises
-`logging_loki.emitter.LokiPushError` and the records in that batch are dropped.
-The HTTP session is kept open, since the connection is still healthy — only a
+## Retries
+
+Like Grafana Alloy's `loki.write`, `LokiQueueHandler` retries a push that failed
+with `429 Too Many Requests`, a `5xx` or a network error, using exponential
+backoff with jitter (0.5s, 1s, 2s, … capped at 5 minutes, 10 retries by default).
+A `Retry-After` header from Loki is honoured, within the same cap. While a push
+waits, new records keep queueing up behind it and are sent once it goes through.
+
+Other rejections (`400` for a malformed or too old entry, `401`, …) are not
+retried. Once the retries run out, `logging_loki.emitter.LokiPushError` is
+reported and the records in that batch are dropped. The HTTP session is kept
+open on a rejected push, since the connection is still healthy — only a
 transport-level failure closes it and forces a reconnect.
+
+A bare `LokiHandler` does not retry by default, because it pushes on the thread
+that logs; pass `max_retries=` to change that. At shutdown, pending backoff is
+called off, so the final flush makes one attempt and exit is never held up.
 
 ## Forking servers
 

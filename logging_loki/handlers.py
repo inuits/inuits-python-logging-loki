@@ -17,7 +17,7 @@ import requests
 
 from logging_loki import const
 
-from logging_loki.emitter import BasicAuth, LokiEmitter
+from logging_loki.emitter import LOKI_MAX_BACKOFF, LOKI_MAX_RETRIES, LOKI_MIN_BACKOFF, BasicAuth, LokiEmitter
 
 #: Number of records buffered before a batch is pushed regardless of the
 #: interval. Kept high on purpose: a small capacity defeats batching and is what
@@ -80,10 +80,18 @@ class LokiQueueHandler(QueueHandler):
     handler: Union['LokiBatchHandler', 'LokiHandler']
 
     def __init__(self, queue: Queue, batch_interval: Optional[float] = None, **kwargs):
-        """Create new logger handler with the specified queue and kwargs for the `LokiHandler`."""
+        """
+        Create new logger handler with the specified queue and kwargs for the `LokiHandler`.
+
+        Unlike a bare `LokiHandler`, failed pushes are retried with backoff by
+        default (`LOKI_MAX_RETRIES`): the wait happens on the listener thread,
+        while new records keep queueing up behind it.
+        """
         super().__init__(queue)
 
+        kwargs.setdefault("max_retries", LOKI_MAX_RETRIES)
         loki_handler = LokiHandler(**kwargs)  # noqa: WPS110
+        self.loki_handler = loki_handler
         self.handler = LokiBatchHandler(batch_interval, target=loki_handler) if batch_interval else loki_handler
 
         self.listener = QueueListener(self.queue, self.handler)
@@ -118,6 +126,9 @@ class LokiQueueHandler(QueueHandler):
         afterwards pushes the records still sitting in the batch buffer.
         """
         try:
+            # A push stuck in backoff would keep the listener from stopping:
+            # give up retrying, so shutdown makes one last attempt per batch.
+            self.loki_handler.emitter.stop_retrying()
             self._stop_listener()  # drains the queue into the target handler
             self.handler.close()   # flushes what is buffered, then releases it
         finally:
@@ -149,6 +160,9 @@ class LokiHandler(logging.Handler):
         timeout: Optional[Union[float, Tuple[float, float]]] = None,
         structured_metadata: Optional[dict] = None,
         props_to_structured_metadata: Optional[list[str] | dict] = None,
+        max_retries: int = 0,
+        min_backoff: float = LOKI_MIN_BACKOFF,
+        max_backoff: float = LOKI_MAX_BACKOFF,
     ):
         """
         Create new Loki logging handler.
@@ -166,6 +180,10 @@ class LokiHandler(logging.Handler):
             timeout: Optional timeout passed to `requests`, either a single value or a `(connect, read)` tuple. Defaults to the emitter's own timeout.
             structured_metadata: Default metadata attached to each log entry.
             props_to_structured_metadata: List of record properties to send as metadata, or a dict to rename them.
+            max_retries: Retries of a push that failed with a 429, a 5xx or a network error. Defaults to `0` here, because
+                this handler pushes on the thread that logs; `LokiQueueHandler` enables retries by default.
+            min_backoff: Seconds before the first retry; doubles on every following one.
+            max_backoff: Upper bound, in seconds, of a single wait between retries.
 
         """
         super().__init__()
@@ -174,6 +192,7 @@ class LokiHandler(logging.Handler):
             url, tags, headers, auth, as_json, props_to_labels, level_tag, logger_tag, verify,
             structured_metadata=structured_metadata,
             props_to_structured_metadata=props_to_structured_metadata,
+            max_retries=max_retries, min_backoff=min_backoff, max_backoff=max_backoff,
             **emitter_kwargs,
         )
 
@@ -195,8 +214,9 @@ class LokiHandler(logging.Handler):
         self.emitter.reset_session()
 
     def close(self) -> None:
-        """Release the HTTP session before shutting down."""
+        """Stop retrying and release the HTTP session before shutting down."""
         try:
+            self.emitter.stop_retrying()
             self.emitter.close()
         finally:
             super().close()
@@ -266,6 +286,8 @@ class LokiBatchHandler(MemoryHandler):
         """Stop the timer, flush what is left, and close the target handler."""
         self._stopped.set()
         target = self.target
+        if target is not None:
+            target.emitter.stop_retrying()  # the final flush gets one attempt
         try:
             super().close()  # flushes the buffer, then drops the target
         finally:
