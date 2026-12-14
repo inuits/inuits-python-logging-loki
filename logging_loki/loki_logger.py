@@ -19,7 +19,9 @@ class LokiLogger:
         log_format: str | None = None,
         log_dateformat: str | None = None,
         log_level: str | int = logging.INFO,
-        batch_interval: float | None = None
+        batch_interval: float | None = None,
+        structured_metadata: dict | None = None,
+        props_to_structured_metadata: list[str] | dict | None = None,
     ):
         logging.basicConfig(
             format="%(asctime)s %(process)d,%(threadName)s %(filename)s:%(lineno)d [%(levelname)s] %(message)s" if
@@ -41,6 +43,8 @@ class LokiLogger:
                 url=loki_url,
                 tags=default_loki_labels,
                 headers=headers,
+                structured_metadata=structured_metadata,
+                props_to_structured_metadata=props_to_structured_metadata,
             )
             self.logger.addHandler(self.handler)
             self.info(

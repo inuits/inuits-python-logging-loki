@@ -54,13 +54,54 @@ handler = logging_loki.LokiHandler(
     url="https://my-loki-instance/loki/api/v1/push",
     tags={"application": "my-app"},
     props_to_labels = {
-        "otelTraceID": "trace_id"
+        "otelTraceID": "trace_id",
         "otelSpanID":  "span_id"
     }
 )
 ```
 
 In this case, the properties `otelTraceID` & `otelSpanID` will be renamed to `trace_id` & `span_id` loki labels
+
+## Structured metadata and OpenTelemetry
+
+Use `props_to_structured_metadata` to send properties from a Python `LogRecord`
+as per-entry structured metadata. For example, when OpenTelemetry logging
+instrumentation injects `otelTraceID` and `otelSpanID`, configure:
+
+```python
+handler = logging_loki.LokiHandler(
+    url="https://my-loki-instance/loki/api/v1/push",
+    tags={"application": "my-app"},
+    props_to_structured_metadata={
+        "otelTraceID": "trace_id",
+        "otelSpanID": "span_id",
+    },
+    structured_metadata={"deployment": "production"},
+)
+logger = logging.getLogger("my-logger")
+logger.addHandler(handler)
+logger.info(
+    "Request completed",
+    extra={"structured_metadata": {"user_id": "user123"}},
+)
+```
+
+A list such as `["otelTraceID", "otelSpanID"]` keeps the original property
+names; a dict renames them. Missing properties are omitted. These options also
+work with `LokiQueueHandler` (including batching) and `LokiLogger`.
+
+Metadata is sent as the third item in `[timestamp, message, metadata]`, following
+[Loki's JSON push API](https://grafana.com/docs/loki/latest/reference/loki-http-api/#ingest-logs).
+Trace and span IDs configured this way are metadata rather than stream labels.
+This uses the existing Loki push endpoint; OpenTelemetry instrumentation must
+be configured separately to inject the record properties.
+
+Handler defaults in `structured_metadata` are overridden by mapped record
+properties, then by `extra["structured_metadata"]`. Keys must be strings.
+Scalar values are converted to strings (`None` becomes `"null"`); nested objects
+and arrays are rejected. Empty metadata is omitted, preserving the existing
+two-item log entry format. Loki must be configured to accept
+[structured metadata](https://grafana.com/docs/loki/latest/get-started/labels/structured-metadata/).
 
 ## Non-blocking mode
 

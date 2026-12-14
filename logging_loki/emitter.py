@@ -136,6 +136,8 @@ class LokiEmitter:
             LOKI_CONNECT_TIMEOUT,
             LOKI_READ_TIMEOUT,
         ),
+        structured_metadata: Optional[dict] = None,
+        props_to_structured_metadata: Optional[list[str] | dict] = None,
         max_retries: int = 0,
         min_backoff: float = LOKI_MIN_BACKOFF,
         max_backoff: float = LOKI_MAX_BACKOFF,
@@ -149,6 +151,9 @@ class LokiEmitter:
             auth: Optional tuple with username and password for basic HTTP authentication.
             timeout: Timeout passed to `requests`, either a single value or a
                 `(connect, read)` tuple.
+            structured_metadata: Default metadata attached to each log entry.
+            props_to_structured_metadata: Record properties to copy as metadata,
+                either a list of names or a dict mapping properties to metadata keys.
             max_retries: How often a push that failed with a 429, a 5xx or a
                 network error is sent again before its records are dropped.
                 `0` (the default) never retries.
@@ -156,7 +161,6 @@ class LokiEmitter:
                 doubles on every following retry.
             max_backoff: Upper bound, in seconds, of a single wait, also when
                 Loki asks for a longer one with `Retry-After`.
-
         """
         #: Tags that will be added to all records handled by this handler.
         self.tags = tags or {}
@@ -178,6 +182,8 @@ class LokiEmitter:
         self.verify = verify
         #: Timeout passed to requests, a single value or a (connect, read) tuple
         self.timeout = timeout
+        self.structured_metadata = structured_metadata or {}
+        self.props_to_structured_metadata = props_to_structured_metadata or []
         #: Retries of a failed push, and the backoff between them.
         self.max_retries = max_retries
         self.min_backoff = min_backoff
@@ -339,6 +345,32 @@ class LokiEmitter:
 
         return tags
 
+    def build_structured_metadata(self, record: logging.LogRecord) -> dict:
+        """Build flat, string-valued metadata without modifying the record."""
+        metadata = dict(self.structured_metadata)
+        for prop in self.props_to_structured_metadata:
+            if hasattr(record, prop):
+                key = (
+                    prop if isinstance(self.props_to_structured_metadata, list)
+                    else self.props_to_structured_metadata[prop]
+                )
+                metadata[key] = getattr(record, prop)
+
+        passed_metadata = getattr(record, "structured_metadata", None)
+        if passed_metadata is not None:
+            if not isinstance(passed_metadata, dict):
+                raise TypeError("structured_metadata must be a dict")
+            metadata.update(passed_metadata)
+
+        result = {}
+        for key, value in metadata.items():
+            if not isinstance(key, str):
+                raise TypeError("structured metadata keys must be strings")
+            if value is not None and not isinstance(value, (str, int, float, bool)):
+                raise TypeError("structured metadata values must be scalars")
+            result[key] = "null" if value is None else str(value)
+        return result
+
     def build_payload(self, record: logging.LogRecord, line: str) -> dict:
         """Build JSON payload with a log entry."""
         labels = self.build_tags(record, line)
@@ -351,9 +383,14 @@ class LokiEmitter:
             else line
         )
 
+        values = [ts, line]
+        metadata = self.build_structured_metadata(record)
+        if metadata:
+            values.append(metadata)
+
         stream = {
             "stream": labels,
-            "values": [[ts, line]],
+            "values": [values],
         }
         return {"streams": [stream]}
 
